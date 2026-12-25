@@ -116,7 +116,7 @@ export default async ({ req, res, log, error }) => {
       // ── WORKFLOW 1: Stream preferences only (streamPrefsOpen → sem1GradesOpen)
       if (wf.inStreamPrefsWindow) {
         await runStreamChoiceCounts(database, documents, y, log);
-        results.push(`${y}: streamPrefs (choices + estimated cutoffs)`);
+        results.push(`${y}: streamPrefs (choices)`);
       }
 
       // ── WORKFLOW 2: Grades available (sem1GradesOpen → streamResultsOpen)
@@ -148,24 +148,15 @@ export default async ({ req, res, log, error }) => {
 //  PIPELINE: Stream choice counts  (was streams.js)
 // ═════════════════════════════════════════════════════════════════════════════
 
-async function runStreamChoiceCounts(database, documents, year, log) {
+export async function runStreamChoiceCounts(database, documents, year, log) {
   const choiceCounts = {};
   for (const k of STREAM_KEYS) {
-    choiceCounts[k] = { firstChoice: 0, secondChoice: 0, thirdChoice: 0, freeChoice: 0 };
+    choiceCounts[k] = { firstChoice: 0, secondChoice: 0, thirdChoice: 0 };
   }
-  let totalFreeChoice = 0;
 
   for (const doc of documents) {
     if (!doc.streams || doc.streams === 'null') continue;
     const prefs = doc.streams.split(',').map(s => s.trim().toLowerCase());
-    const isFreeChoice = doc.freechoice === true;
-    if (isFreeChoice) {
-      totalFreeChoice++;
-      const firstPref = prefs[0];
-      if (choiceCounts[firstPref]) {
-        choiceCounts[firstPref].freeChoice++;
-      }
-    }
     prefs.forEach((stream, idx) => {
       if (!choiceCounts[stream]) return;
       if (idx === 0) choiceCounts[stream].firstChoice++;
@@ -179,14 +170,12 @@ async function runStreamChoiceCounts(database, documents, year, log) {
       firstChoice: choiceCounts[k].firstChoice,
       secondChoice: choiceCounts[k].secondChoice,
       thirdChoice: choiceCounts[k].thirdChoice,
-      freeChoice: choiceCounts[k].freeChoice,
     });
   }
 
   const validCount = documents.filter(d => d.streams && d.streams !== 'null' && d.streams.trim() !== '').length;
   await patchCutoffDocument(database, `${year}_total`, {
     streamCount: validCount,
-    freeChoice: totalFreeChoice,
   });
 
   log(`   [choiceCounts] updated ${year}_* cutoff docs`);
@@ -233,9 +222,9 @@ async function runGradeDistributions(database, documents, year, log) {
 //  PIPELINE: Estimated cutoffs  (was main.js calculateCutoffs)
 // ═════════════════════════════════════════════════════════════════════════════
 
-async function runEstimatedCutoffs(database, documents, year, log) {
-  const sorted = [...documents]
-    .filter(d => d.gpa !== 0)
+export async function runEstimatedCutoffs(database, documents, year, log) {
+  const sorted = documents
+    .filter(d => d.gpa > 0)
     .sort((a, b) => {
       if (a.freechoice && !b.freechoice) return -1;
       if (!a.freechoice && b.freechoice) return 1;
@@ -263,12 +252,16 @@ async function runEstimatedCutoffs(database, documents, year, log) {
     if (!student.freechoice) continue;
     if (!student.streams || student.streams === 'null') continue;
     const first = student.streams.split(',')[0]?.trim().toLowerCase();
-    if (first && streamCounts[first] !== undefined) {
+    if (Object.hasOwn(streamCounts, first)) {
       streamCounts[first]++;
       assigned.add(student.$id);
       choiceOutcomeCounts.firstChoice++;
     }
   }
+
+  // Capture only graded free-choice placements before regular students fill seats.
+  const freeChoiceCounts = { ...streamCounts };
+  const totalFreeChoice = assigned.size;
 
   // Regular students by descending GPA
   for (const student of sorted) {
@@ -308,6 +301,7 @@ async function runEstimatedCutoffs(database, documents, year, log) {
   for (const k of STREAM_KEYS) {
     await patchCutoffDocument(database, `${year}_${k}`, {
       streamCount: streamCounts[k],
+      freeChoice: freeChoiceCounts[k],
       streamCutoff: cutoffGPAs[k],
     });
   }
@@ -315,6 +309,7 @@ async function runEstimatedCutoffs(database, documents, year, log) {
   const nullStreamsCount = documents.filter(d => !d.streams || d.streams === 'null' || d.streams.trim() === '').length;
   await patchCutoffDocument(database, `${year}_total`, {
     streamCount: documents.length - nullStreamsCount,
+    freeChoice: totalFreeChoice,
     firstChoice: choiceOutcomeCounts.firstChoice,
     secondChoice: choiceOutcomeCounts.secondChoice,
     thirdChoice: choiceOutcomeCounts.thirdChoice,
